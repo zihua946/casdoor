@@ -412,6 +412,23 @@ func (c *ApiController) Logout() {
 		// "client_id"), see: https://github.com/casdoor/casdoor/issues/5607
 		// TODO https://github.com/casdoor/casdoor/pull/1494#discussion_r1095675265
 		if user == "" {
+			// RP-initiated logout is idempotent. A relying party may revoke its token
+			// before the browser reaches this endpoint, or the Casdoor session may
+			// already have expired. In both cases a valid post-logout redirect must
+			// still complete instead of leaving the browser on a JSON API response.
+			if redirectUri != "" {
+				var application *object.Application
+				if clientId != "" {
+					app, err := object.GetApplicationByClientId(clientId)
+					if err != nil {
+						c.ResponseError(err.Error())
+						return
+					}
+					application = app
+				}
+				c.redirectToPostLogout(application, redirectUri, state)
+				return
+			}
 			c.ResponseOk()
 			return
 		}
