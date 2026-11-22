@@ -515,6 +515,12 @@ func (c *ApiController) IntrospectToken() {
 		return
 	}
 
+	if response, handled := object.IntrospectResourceToken(application, tokenValue, c.Ctx.Input.Query("token_type_hint"), c.Ctx.Request.Host); handled {
+		c.Data["json"] = response
+		c.ServeJSON()
+		return
+	}
+
 	respondWithInactiveToken := func() {
 		c.Data["json"] = &object.IntrospectionResponse{Active: false}
 		c.ServeJSON()
@@ -633,6 +639,8 @@ func (c *ApiController) IntrospectToken() {
 
 		introspectionResponse.TokenType = token.TokenType
 		introspectionResponse.ClientId = application.ClientId
+		introspectionResponse.ClientOrganization = application.Organization
+		introspectionResponse.ClientDynamicMCP = application.IsDynamicMCPClient()
 
 		// Expose DPoP key binding in the introspection response (RFC 9449 §8).
 		if token.DPoPJkt != "" {
