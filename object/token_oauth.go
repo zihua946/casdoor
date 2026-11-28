@@ -147,6 +147,10 @@ func GetOAuthToken(grantType string, clientId string, clientSecret string, code 
 		Scope:        token.Scope,
 	}
 
+	if token.GrantType == resourceExchangeGrant {
+		tokenWrapper.IssuedTokenType = "urn:ietf:params:oauth:token-type:access_token"
+		tokenWrapper.IdToken = ""
+	}
 	return tokenWrapper, nil
 }
 
@@ -614,6 +618,17 @@ func GetTokenExchangeToken(application *Application, clientSecret string, subjec
 			Error:            InvalidClient,
 			ErrorDescription: "client_secret is invalid",
 		}, nil
+	}
+
+	resources, enabled, policyErr := resourceExchangePolicy(application.ClientId)
+	if policyErr != nil {
+		return nil, nil, policyErr
+	}
+	if enabled {
+		if clientSecret == "" {
+			return nil, &TokenError{Error: InvalidClient, ErrorDescription: "client authentication is required"}, nil
+		}
+		return getResourceExchangeToken(application, subjectToken, subjectTokenType, audience, scope, host, resources)
 	}
 
 	if subjectToken == "" {

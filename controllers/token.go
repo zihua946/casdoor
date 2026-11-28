@@ -515,6 +515,12 @@ func (c *ApiController) IntrospectToken() {
 		return
 	}
 
+	if response, handled := object.IntrospectResourceToken(application, tokenValue, c.Ctx.Input.Query("token_type_hint"), c.Ctx.Request.Host); handled {
+		c.Data["json"] = response
+		c.ServeJSON()
+		return
+	}
+
 	respondWithInactiveToken := func() {
 		c.Data["json"] = &object.IntrospectionResponse{Active: false}
 		c.ServeJSON()

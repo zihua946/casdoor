@@ -20,17 +20,24 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestDiscoveryRegistrationDoesNotHardcodeOrganization(t *testing.T) {
+func TestDiscoveryRegistrationDefaultsToKnowyet(t *testing.T) {
+	t.Setenv("oauthRegistrationOrganization", "")
 	for _, origin := range []string{"http://127.0.0.1:8000", "https://login.example.com"} {
 		t.Run(origin, func(t *testing.T) {
 			t.Setenv("origin", origin)
 			t.Setenv("originFrontend", "")
 			discovery := GetOidcDiscovery("ignored.example.com", "")
-			assert.Equal(t, origin+"/api/oauth/register", discovery.RegistrationEndpoint)
+			assert.Equal(t, origin+"/api/oauth/register?organization=knowyet", discovery.RegistrationEndpoint)
 			assert.Equal(t, origin, discovery.Issuer)
 			assert.Equal(t, origin+"/api/login/oauth/access_token", discovery.TokenEndpoint)
 			assert.Equal(t, origin+"/.well-known/jwks", discovery.JwksUri)
 			assert.Equal(t, []string{"S256"}, discovery.CodeChallengeMethodsSupported)
 		})
 	}
+}
+
+func TestDiscoveryRegistrationConfiguredOrganization(t *testing.T) {
+	t.Setenv("origin", "https://login.test")
+	t.Setenv("oauthRegistrationOrganization", "team space")
+	assert.Equal(t, "https://login.test/api/oauth/register?organization=team+space", GetOidcDiscovery("ignored", "").RegistrationEndpoint)
 }

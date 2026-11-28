@@ -26,6 +26,7 @@ import (
 
 	"github.com/casdoor/casdoor/i18n"
 	"github.com/casdoor/casdoor/util"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/xorm-io/core"
 )
 
@@ -58,12 +59,13 @@ type Code struct {
 }
 
 type TokenWrapper struct {
-	AccessToken  string `json:"access_token"`
-	IdToken      string `json:"id_token"`
-	RefreshToken string `json:"refresh_token"`
-	TokenType    string `json:"token_type"`
-	ExpiresIn    int    `json:"expires_in"`
-	Scope        string `json:"scope"`
+	IssuedTokenType string `json:"issued_token_type,omitempty"`
+	AccessToken     string `json:"access_token"`
+	IdToken         string `json:"id_token"`
+	RefreshToken    string `json:"refresh_token"`
+	TokenType       string `json:"token_type"`
+	ExpiresIn       int    `json:"expires_in"`
+	Scope           string `json:"scope"`
 }
 
 type TokenError struct {
@@ -678,6 +680,13 @@ func mintImplicitToken(application *Application, username string, scope string, 
 // It uses the ISSUING application's certificate (not the requesting client's) and
 // enforces audience binding to prevent cross-client token reuse.
 func parseAndValidateSubjectToken(subjectToken string, requestingClientId string) (owner, name, scope string, tokenErr *TokenError, err error) {
+	// A new delegated token must never enter the legacy exchange path (which
+	// would drop its parent revocation binding). Unverified data can only deny.
+	candidate := &resourceExchangeClaims{}
+	if _, _, parseErr := jwt.NewParser().ParseUnverified(subjectToken, candidate); parseErr == nil && candidate.ParentHash != "" {
+		return "", "", "", &TokenError{Error: InvalidGrant, ErrorDescription: "resource exchange tokens cannot be exchanged again"}, nil
+	}
+
 	unverifiedToken, err := ParseJwtTokenWithoutValidation(subjectToken)
 	if err != nil {
 		return "", "", "", &TokenError{Error: InvalidGrant, ErrorDescription: fmt.Sprintf("invalid subject_token: %s", err.Error())}, nil
@@ -694,6 +703,12 @@ func parseAndValidateSubjectToken(subjectToken string, requestingClientId string
 	}
 	if issuingApp == nil {
 		return "", "", "", &TokenError{Error: InvalidGrant, ErrorDescription: fmt.Sprintf("subject_token issuing application not found: %s", unverifiedClaims.Azp)}, nil
+	}
+
+	// Resource-bound dynamic grants require the operator's explicit delegation
+	// policy, regardless of JWT format. Do not change ordinary legacy exchanges.
+	if issuingApp.IsDynamicMCPClient() && (len(unverifiedClaims.Audience) != 1 || unverifiedClaims.Audience[0] != issuingApp.ClientId) {
+		return "", "", "", &TokenError{Error: InvalidGrant, ErrorDescription: "dynamic resource tokens require an explicit exchange policy"}, nil
 	}
 
 	cert, err := getCertByApplication(issuingApp)
