@@ -4,33 +4,16 @@ package object
 
 import (
 	"crypto/subtle"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/casdoor/casdoor/conf"
 	"github.com/casdoor/casdoor/util"
 	"github.com/golang-jwt/jwt/v5"
 )
 
 const resourceExchangeGrant = "resource_token_exchange"
-
-// Policy is operator-owned, never writable through dynamic client registration.
-// Entries are exact resource URLs, not prefixes or wildcard grants.
-func resourceExchangePolicy(clientID string) ([]string, bool, error) {
-	raw := conf.GetConfigString("oauthTokenExchangeResources")
-	if raw == "" {
-		return nil, false, nil
-	}
-	var policies map[string][]string
-	if err := json.Unmarshal([]byte(raw), &policies); err != nil {
-		return nil, false, fmt.Errorf("invalid oauthTokenExchangeResources configuration")
-	}
-	resources, enabled := policies[clientID]
-	return resources, enabled, nil
-}
 
 type resourceExchangeClaims struct {
 	jwt.RegisteredClaims
@@ -45,19 +28,47 @@ type resourceExchangeClaims struct {
 	ParentHash  string `json:"exchange_parent_hash,omitempty"`
 }
 
-// Lookup uses persisted token state to choose the verification key; no unverified
-// JWT claim controls key selection or authorizes a requester.
-func validateResourceAccessToken(raw, issuer string) (*Token, *Application, *resourceExchangeClaims, error) {
-	row, err := GetTokenByAccessToken(raw)
-	if err != nil {
-		return nil, nil, nil, err
+func getResourceExchangeSource(raw string) (*Token, *Application, bool, error) {
+	candidate := &resourceExchangeClaims{}
+	if _, _, err := jwt.NewParser().ParseUnverified(raw, candidate); err != nil {
+		return nil, nil, false, nil
 	}
-	if row == nil || row.ExpiresIn <= 0 || row.TokenType != "Bearer" || row.DPoPJkt != "" || !row.CodeIsUsed || row.User == "" {
-		return nil, nil, nil, fmt.Errorf("inactive access token")
+	if candidate.ParentHash != "" {
+		return nil, nil, true, nil
+	}
+	row, err := GetTokenByAccessToken(raw)
+	if err != nil || row == nil {
+		return nil, nil, false, err
+	}
+	if row.GrantType == resourceExchangeGrant {
+		return row, nil, true, nil
+	}
+	if row.Resource == "" {
+		return nil, nil, false, nil
 	}
 	app, err := GetApplication(util.GetId(row.Owner, row.Application))
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, false, err
+	}
+	return row, app, true, nil
+}
+
+func validateResourceAccessToken(raw, issuer string, row *Token, app *Application) (*Token, *Application, *resourceExchangeClaims, error) {
+	var err error
+	if row == nil {
+		row, err = GetTokenByAccessToken(raw)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	if row == nil || row.AccessTokenHash != getTokenHash(raw) || row.ExpiresIn <= 0 || row.TokenType != "Bearer" || row.DPoPJkt != "" || (row.CodeExpireIn > 0 && !row.CodeIsUsed) || row.User == "" {
+		return nil, nil, nil, fmt.Errorf("inactive access token")
+	}
+	if app == nil {
+		app, err = GetApplication(util.GetId(row.Owner, row.Application))
+		if err != nil {
+			return nil, nil, nil, err
+		}
 	}
 	if app == nil || app.DisableSignin {
 		return nil, nil, nil, fmt.Errorf("inactive application")
@@ -88,24 +99,24 @@ func validateResourceAccessToken(raw, issuer string) (*Token, *Application, *res
 	return row, app, claims, nil
 }
 
-func validateResourceDelegation(service *Application, source *Token, sourceApp *Application, claims *resourceExchangeClaims, resources []string) error {
-	if service.DisableSignin || service.ClientSecret == "" || service.IsDynamicMCPClient() || !slices.Contains(service.GrantTypes, "urn:ietf:params:oauth:grant-type:token-exchange") || source.CodeChallenge == "" || !sourceApp.IsDynamicMCPClient() || service.Organization != source.Organization || source.GrantType == resourceExchangeGrant || claims.ParentHash != "" || source.Resource == "" || claims.Audience[0] != source.Resource || !slices.Contains(resources, source.Resource) {
+func validateResourceDelegation(service *Application, source *Token, claims *resourceExchangeClaims) error {
+	if service.DisableSignin || service.ClientSecret == "" || !slices.Contains(service.GrantTypes, "urn:ietf:params:oauth:grant-type:token-exchange") || service.Organization != source.Organization || source.GrantType == resourceExchangeGrant || claims.ParentHash != "" || source.Resource == "" || claims.Audience[0] != source.Resource {
 		return fmt.Errorf("resource delegation is not allowed")
 	}
 	return nil
 }
 
-func getResourceExchangeToken(app *Application, raw, tokenType, audience, scope, host string, resources []string) (*Token, *TokenError, error) {
+func getResourceExchangeToken(app *Application, raw, tokenType, audience, scope, host string, source *Token, sourceApp *Application) (*Token, *TokenError, error) {
 	denied := &TokenError{Error: InvalidGrant, ErrorDescription: "resource delegation is not allowed"}
 	if tokenType != "urn:ietf:params:oauth:token-type:access_token" || audience != app.ClientId || len(strings.Fields(scope)) == 0 {
 		return nil, denied, nil
 	}
 	_, issuer := getOriginFromHost(host)
-	source, sourceApp, claims, err := validateResourceAccessToken(raw, issuer)
+	source, sourceApp, claims, err := validateResourceAccessToken(raw, issuer, source, sourceApp)
 	if err != nil {
 		return nil, denied, nil
 	}
-	if validateResourceDelegation(app, source, sourceApp, claims, resources) != nil {
+	if validateResourceDelegation(app, source, claims) != nil {
 		return nil, denied, nil
 	}
 	for _, requested := range strings.Fields(scope) {
@@ -158,24 +169,26 @@ func getResourceExchangeToken(app *Application, raw, tokenType, audience, scope,
 	return token, nil, err
 }
 
-// IntrospectResourceToken is isolated from legacy introspection. Disabling the
-// policy immediately invalidates these grants, including previously minted ones.
 func IntrospectResourceToken(app *Application, raw, hint, host string) (*IntrospectionResponse, bool) {
-	resources, enabled, err := resourceExchangePolicy(app.ClientId)
-	// Unverified fields only select the stricter branch; they never authorize.
-	// Legacy clients incur no additional database lookup or signature verification.
 	candidate := &resourceExchangeClaims{}
 	_, _, parseErr := jwt.NewParser().ParseUnverified(raw, candidate)
 	controlled := parseErr == nil && candidate.ParentHash != ""
-	if !controlled && (!enabled || candidate.Azp == app.ClientId) {
+	if !controlled && candidate.Azp == app.ClientId {
 		return nil, false
 	}
 	inactive := &IntrospectionResponse{Active: false}
-	if err != nil || parseErr != nil || !enabled || (hint != "" && hint != "access_token") {
+	row, sourceApp, resourceToken, err := getResourceExchangeSource(raw)
+	if err != nil {
+		return inactive, true
+	}
+	if !resourceToken {
+		return nil, false
+	}
+	if parseErr != nil || (hint != "" && hint != "access_token") {
 		return inactive, true
 	}
 	_, issuer := getOriginFromHost(host)
-	row, sourceApp, claims, err := validateResourceAccessToken(raw, issuer)
+	row, sourceApp, claims, err := validateResourceAccessToken(raw, issuer, row, sourceApp)
 	if err != nil {
 		return inactive, true
 	}
@@ -187,8 +200,8 @@ func IntrospectResourceToken(app *Application, raw, hint, host string) (*Introsp
 		if err != nil || parent == nil || subtle.ConstantTimeCompare([]byte(parent.AccessTokenHash), []byte(claims.ParentHash)) != 1 {
 			return inactive, true
 		}
-		parent, parentApp, parentClaims, err := validateResourceAccessToken(parent.AccessToken, issuer)
-		if err != nil || validateResourceDelegation(app, parent, parentApp, parentClaims, resources) != nil || parentClaims.Subject != claims.Subject || claims.ExpiresAt.After(parentClaims.ExpiresAt.Time) {
+		parent, _, parentClaims, err := validateResourceAccessToken(parent.AccessToken, issuer, parent, nil)
+		if err != nil || validateResourceDelegation(app, parent, parentClaims) != nil || parentClaims.Subject != claims.Subject || claims.ExpiresAt.After(parentClaims.ExpiresAt.Time) {
 			return inactive, true
 		}
 		for _, scope := range strings.Fields(claims.Scope) {
@@ -196,7 +209,7 @@ func IntrospectResourceToken(app *Application, raw, hint, host string) (*Introsp
 				return inactive, true
 			}
 		}
-	} else if validateResourceDelegation(app, row, sourceApp, claims, resources) != nil {
+	} else if validateResourceDelegation(app, row, claims) != nil {
 		return inactive, true
 	}
 	return &IntrospectionResponse{Active: true, Scope: claims.Scope, Username: row.User, TokenType: row.TokenType, Exp: claims.ExpiresAt.Unix(), Iat: claims.IssuedAt.Unix(), Sub: claims.Subject, Aud: claims.Audience, Iss: claims.Issuer, Jti: claims.ID, ClientId: sourceApp.ClientId, ClientOrganization: sourceApp.Organization, ClientDynamicMCP: sourceApp.IsDynamicMCPClient()}, true

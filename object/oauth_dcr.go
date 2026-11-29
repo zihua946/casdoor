@@ -23,6 +23,8 @@ import (
 	"github.com/casdoor/casdoor/util"
 )
 
+const DefaultDynamicClientOrganization = "knowyet"
+
 // DynamicClientRegistrationRequest represents an RFC 7591 client registration request
 type DynamicClientRegistrationRequest struct {
 	ClientName              string   `json:"client_name,omitempty"`
@@ -69,6 +71,9 @@ type DcrError struct {
 
 // RegisterDynamicClient creates a new application based on DCR request (RFC 7591)
 func RegisterDynamicClient(req *DynamicClientRegistrationRequest, organization string, registrationClientUri string) (*DynamicClientRegistrationResponse, *DcrError, error) {
+	if organization == "" {
+		organization = DefaultDynamicClientOrganization
+	}
 	// Validate organization exists and has DCR enabled
 	org, err := GetOrganization(util.GetId("admin", organization))
 	if err != nil {
@@ -89,14 +94,6 @@ func RegisterDynamicClient(req *DynamicClientRegistrationRequest, organization s
 		}, nil
 	}
 
-	// Validate required fields
-	if len(req.RedirectUris) == 0 {
-		return nil, &DcrError{
-			Error:            "invalid_redirect_uri",
-			ErrorDescription: "redirect_uris is required and must contain at least one URI",
-		}, nil
-	}
-
 	// Set defaults
 	if req.ClientName == "" {
 		clientIdPrefix := util.GenerateClientId()
@@ -108,8 +105,8 @@ func RegisterDynamicClient(req *DynamicClientRegistrationRequest, organization s
 	if len(req.GrantTypes) == 0 {
 		req.GrantTypes = []string{"authorization_code"}
 	}
-	if len(req.ResponseTypes) == 0 {
-		req.ResponseTypes = []string{"code"}
+	if denial := validateDynamicClientMetadata(req); denial != nil {
+		return nil, denial, nil
 	}
 	if req.TokenEndpointAuthMethod == "" {
 		req.TokenEndpointAuthMethod = "client_secret_basic"
@@ -132,6 +129,7 @@ func RegisterDynamicClient(req *DynamicClientRegistrationRequest, organization s
 	var inheritedEnableSigninSession, inheritedEnableWebAuthn, inheritedEnableAutoSignin bool
 	var inheritedTags []string
 	var inheritedCert string
+	var inheritedCustomScopes []*ScopeDescription
 	defaultApp, err := GetDefaultApplication(util.GetId("admin", organization))
 	if err == nil && defaultApp != nil {
 		inheritedProviders = defaultApp.Providers
@@ -146,6 +144,7 @@ func RegisterDynamicClient(req *DynamicClientRegistrationRequest, organization s
 		inheritedEnableAutoSignin = defaultApp.EnableAutoSignin
 		inheritedTags = defaultApp.Tags
 		inheritedCert = defaultApp.Cert
+		inheritedCustomScopes = defaultApp.CustomScopes
 	}
 
 	var scopes []*ScopeItem
@@ -162,38 +161,38 @@ func RegisterDynamicClient(req *DynamicClientRegistrationRequest, organization s
 	createdTime := util.GetCurrentTime()
 
 	application := &Application{
-		Owner:                "admin",
-		Name:                 appName,
-		Organization:         organization,
-		CreatedTime:          createdTime,
-		DisplayName:          req.ClientName,
-		Category:             "Agent",
-		Type:                 "MCP",
-		Scopes:               scopes,
-		Cert:                 inheritedCert,
-		Logo:                 firstNonEmpty(req.LogoUri, inheritedLogo),
-		ThemeData:            inheritedThemeData,
-		FooterHtml:           inheritedFooterHtml,
-		FormCss:              inheritedFormCss,
-		SigninItems:          inheritedSigninItems,
-		HomepageUrl:          req.ClientUri,
-		ClientId:             clientId,
-		ClientSecret:         clientSecret,
-		RedirectUris:         req.RedirectUris,
-		GrantTypes:           req.GrantTypes,
-		EnablePassword:       true,
-		EnableSignUp:         false,
-		DisableSignin:        false,
-		EnableSigninSession:  inheritedEnableSigninSession,
-		EnableCodeSignin:     true,
-		EnableAutoSignin:     inheritedEnableAutoSignin,
-		EnableWebAuthn:       inheritedEnableWebAuthn,
-		TokenFormat:          org.DefaultTokenFormat,
-		ExpireInHours:        168,
-		RefreshExpireInHours: 168,
-		CookieExpireInHours:  720,
-		FormOffset:           2,
-		// Tags restrict which users can sign in; they are not application labels.
+		Owner:                   "admin",
+		Name:                    appName,
+		Organization:            organization,
+		CreatedTime:             createdTime,
+		DisplayName:             req.ClientName,
+		Category:                "Default",
+		Type:                    "OAuth",
+		Scopes:                  scopes,
+		CustomScopes:            inheritedCustomScopes,
+		Cert:                    inheritedCert,
+		Logo:                    firstNonEmpty(req.LogoUri, inheritedLogo),
+		ThemeData:               inheritedThemeData,
+		FooterHtml:              inheritedFooterHtml,
+		FormCss:                 inheritedFormCss,
+		SigninItems:             inheritedSigninItems,
+		HomepageUrl:             req.ClientUri,
+		ClientId:                clientId,
+		ClientSecret:            clientSecret,
+		RedirectUris:            req.RedirectUris,
+		GrantTypes:              req.GrantTypes,
+		EnablePassword:          true,
+		EnableSignUp:            false,
+		DisableSignin:           false,
+		EnableSigninSession:     inheritedEnableSigninSession,
+		EnableCodeSignin:        true,
+		EnableAutoSignin:        inheritedEnableAutoSignin,
+		EnableWebAuthn:          inheritedEnableWebAuthn,
+		TokenFormat:             org.DefaultTokenFormat,
+		ExpireInHours:           168,
+		RefreshExpireInHours:    168,
+		CookieExpireInHours:     720,
+		FormOffset:              2,
 		Tags:                    inheritedTags,
 		TermsOfUse:              req.TosUri,
 		Providers:               inheritedProviders,
@@ -275,11 +274,11 @@ func GetDynamicClientRegistrationResponse(app *Application, registrationClientUr
 
 // UpdateDynamicClient applies a RFC 7592 PUT update to a DCR application
 func UpdateDynamicClient(app *Application, req *DynamicClientRegistrationRequest) (*DynamicClientRegistrationResponse, *DcrError, error) {
-	if len(req.RedirectUris) == 0 {
-		return nil, &DcrError{
-			Error:            "invalid_redirect_uri",
-			ErrorDescription: "redirect_uris is required and must contain at least one URI",
-		}, nil
+	if len(req.GrantTypes) == 0 {
+		req.GrantTypes = app.GrantTypes
+	}
+	if denial := validateDynamicClientMetadata(req); denial != nil {
+		return nil, denial, nil
 	}
 
 	app.DisplayName = firstNonEmpty(req.ClientName, app.DisplayName)
@@ -305,6 +304,49 @@ func UpdateDynamicClient(app *Application, req *DynamicClientRegistrationRequest
 	return GetDynamicClientRegistrationResponse(app, ""), nil, nil
 }
 
+func validateDynamicClientMetadata(req *DynamicClientRegistrationRequest) *DcrError {
+	for _, grant := range req.GrantTypes {
+		switch grant {
+		case "authorization_code", "refresh_token", "password", "client_credentials", "implicit", "token", "id_token", "urn:ietf:params:oauth:grant-type:device_code", "urn:ietf:params:oauth:grant-type:jwt-bearer", "urn:ietf:params:oauth:grant-type:token-exchange":
+		default:
+			return &DcrError{Error: "invalid_client_metadata", ErrorDescription: "unsupported grant_type"}
+		}
+	}
+	if req.ResponseTypes == nil {
+		if slices.Contains(req.GrantTypes, "authorization_code") {
+			req.ResponseTypes = append(req.ResponseTypes, "code")
+		}
+		if slices.Contains(req.GrantTypes, "implicit") || slices.Contains(req.GrantTypes, "token") {
+			req.ResponseTypes = append(req.ResponseTypes, "token")
+		}
+		if slices.Contains(req.GrantTypes, "id_token") {
+			req.ResponseTypes = append(req.ResponseTypes, "id_token")
+		}
+	}
+	for _, response := range req.ResponseTypes {
+		grant := response
+		if response == "code" {
+			grant = "authorization_code"
+		} else if response != "token" && response != "id_token" {
+			return &DcrError{Error: "invalid_client_metadata", ErrorDescription: "unsupported response_type"}
+		}
+		if !slices.Contains(req.GrantTypes, grant) && !((response == "token" || response == "id_token") && slices.Contains(req.GrantTypes, "implicit")) {
+			return &DcrError{Error: "invalid_client_metadata", ErrorDescription: "response_type is inconsistent with grant_types"}
+		}
+	}
+	if (slices.Contains(req.GrantTypes, "authorization_code") || slices.Contains(req.GrantTypes, "implicit") || slices.Contains(req.GrantTypes, "token") || slices.Contains(req.GrantTypes, "id_token")) && len(req.RedirectUris) == 0 {
+		return &DcrError{Error: "invalid_redirect_uri", ErrorDescription: "redirect_uris is required for authorization endpoint grants"}
+	}
+	return nil
+}
+
+func (application *Application) IsGrantTypeAllowed(grantType string) bool {
+	if application.RegistrationAccessToken != "" && grantType == "authorization_code" {
+		return slices.Contains(application.GrantTypes, grantType)
+	}
+	return IsGrantTypeValid(grantType, application.GrantTypes)
+}
+
 // DeleteDynamicClient removes a DCR-registered application
 func DeleteDynamicClient(app *Application) *DcrError {
 	affected, err := DeleteApplication(app)
@@ -317,8 +359,6 @@ func DeleteDynamicClient(app *Application) *DcrError {
 	return nil
 }
 
-// IsDynamicMCPClient reports whether the current registration permits MCP access.
-// The registration credential is never disclosed to the resource server.
 func (application *Application) IsDynamicMCPClient() bool {
 	return application != nil && application.RegistrationAccessToken != "" &&
 		application.Organization != "" && application.Type == "MCP" &&

@@ -16,8 +16,6 @@ import (
 	"github.com/xorm-io/xorm"
 )
 
-// A real SQL fixture and distinct RSA keys exercise persistence and issuer-key
-// selection. No network services or existing Casdoor data are used.
 func TestResourceExchange(t *testing.T) {
 	db, err := xorm.NewEngine("sqlite", ":memory:")
 	require.NoError(t, err)
@@ -25,11 +23,10 @@ func TestResourceExchange(t *testing.T) {
 	previous := ormer
 	ormer = &Ormer{Engine: db}
 	t.Cleanup(func() { ormer = previous; _ = db.Close() })
-	require.NoError(t, db.Sync2(new(Token), new(Application), new(User), new(Cert), new(Organization), new(Provider)))
+	require.NoError(t, db.Sync2(new(Token), new(Application), new(User), new(Cert), new(Organization), new(Provider), new(Permission), new(Role), new(Group), new(ThirdPartyLink)))
 	t.Setenv("origin", "https://login.test")
 	t.Setenv("originFrontend", "")
 	t.Setenv("useGroupPathInToken", "false")
-	t.Setenv("oauthTokenExchangeResources", `{"service":["https://knowledge.test/mcp/owner/kb"]}`)
 	user := &User{Owner: "org", Name: "alice", Id: "user-id"}
 	_, err = db.Insert(user)
 	require.NoError(t, err)
@@ -42,24 +39,22 @@ func TestResourceExchange(t *testing.T) {
 		_, err = db.Insert(cert)
 		require.NoError(t, err)
 	}
-	sourceApp := &Application{Owner: "admin", Name: "dynamic", ClientId: "dynamic", ClientSecret: "dynamic-secret", Organization: "org", Type: "MCP", RegistrationAccessToken: "registration-secret", GrantTypes: []string{"authorization_code"}, Cert: "dynamic", TokenFormat: "JWT", ExpireInHours: 1}
-	service := &Application{Owner: "admin", Name: "service", ClientId: "service", ClientSecret: "service-secret", Organization: "org", Cert: "service", TokenFormat: "JWT", Scopes: []*ScopeItem{{Name: "mcp:invoke"}}, GrantTypes: []string{"urn:ietf:params:oauth:grant-type:token-exchange"}}
+	sourceApp := &Application{Owner: "admin", Name: "dynamic", ClientId: "dynamic", ClientSecret: "dynamic-secret", Organization: "org", Type: "OAuth", RegistrationAccessToken: "registration-secret", GrantTypes: []string{"authorization_code", "refresh_token"}, RedirectUris: []string{"https://client.test/callback"}, Cert: "dynamic", TokenFormat: "JWT", ExpireInHours: 1, RefreshExpireInHours: 2}
+	service := &Application{Owner: "admin", Name: "service", ClientId: "service", ClientSecret: "service-secret", Organization: "org", Cert: "service", TokenFormat: "JWT", ExpireInHours: 1, Scopes: []*ScopeItem{{Name: "system.login"}}, GrantTypes: []string{"urn:ietf:params:oauth:grant-type:token-exchange"}}
 	_, err = db.Insert(sourceApp, service)
 	require.NoError(t, err)
-	// Build an authorization-code token using the production signer; persist it as
-	// redeemed so no unredeemed code can be used as an access credential.
-	raw, _, name, err := generateJwtToken(sourceApp, user, "", "", "", "mcp:invoke", "https://knowledge.test/mcp/owner/kb", "login.test")
+	raw, _, name, err := generateJwtToken(sourceApp, user, "", "", "", "system.login", "https://knowledge.test/mcp/owner/kb", "login.test")
 	require.NoError(t, err)
-	source := &Token{Owner: "admin", Name: name, Application: "dynamic", Organization: "org", User: "alice", AccessToken: raw, ExpiresIn: 3600, Scope: "mcp:invoke", TokenType: "Bearer", CodeIsUsed: true, CodeChallenge: "S256-proof", Resource: "https://knowledge.test/mcp/owner/kb"}
+	source := &Token{Owner: "admin", Name: name, Application: "dynamic", Organization: "org", User: "alice", AccessToken: raw, ExpiresIn: 3600, Scope: "system.login", TokenType: "Bearer", CodeIsUsed: true, CodeExpireIn: time.Now().Add(5 * time.Minute).Unix(), CodeChallenge: "S256-proof", Resource: "https://knowledge.test/mcp/owner/kb"}
 	_, err = AddToken(source)
 	require.NoError(t, err)
 	result, handled := IntrospectResourceToken(service, raw, "access_token", "login.test")
 	require.True(t, handled)
 	require.True(t, result.Active)
 	assert.Equal(t, "dynamic", result.ClientId)
-	assert.True(t, result.ClientDynamicMCP)
+	assert.False(t, result.ClientDynamicMCP)
 	assert.Equal(t, "org", result.ClientOrganization)
-	exchanged, tokenErr, err := GetTokenExchangeToken(service, "service-secret", raw, "urn:ietf:params:oauth:token-type:access_token", "service", "mcp:invoke", "login.test")
+	exchanged, tokenErr, err := GetTokenExchangeToken(service, "service-secret", raw, "urn:ietf:params:oauth:token-type:access_token", "service", "system.login", "login.test")
 	require.NoError(t, err)
 	require.Nil(t, tokenErr)
 	require.NotNil(t, exchanged)
@@ -74,11 +69,38 @@ func TestResourceExchange(t *testing.T) {
 	require.True(t, handled)
 	require.True(t, result.Active)
 	assert.Equal(t, "user-id", result.Sub)
+
+	another := *source
+	another.AccessTokenHash = ""
+	another.Resource = "https://another-mcp.test/mcp/owner/other-kb"
+	another.AccessToken, _, another.Name, err = generateJwtToken(sourceApp, user, "", "", "", "system.login", another.Resource, "login.test")
+	require.NoError(t, err)
+	_, err = AddToken(&another)
+	require.NoError(t, err)
+	otherExchange, denial, err := GetTokenExchangeToken(service, "service-secret", another.AccessToken, "urn:ietf:params:oauth:token-type:access_token", "service", "system.login", "login.test")
+	require.NoError(t, err)
+	require.Nil(t, denial)
+	require.NotNil(t, otherExchange)
+	otherInfo, handled := IntrospectResourceToken(service, otherExchange.AccessToken, "access_token", "login.test")
+	require.True(t, handled)
+	assert.True(t, otherInfo.Active)
+	assert.Equal(t, "user-id", otherInfo.Sub)
+	for _, invalid := range []Application{
+		{Organization: "other", ClientSecret: "service-secret", GrantTypes: service.GrantTypes},
+		{Organization: "org", ClientSecret: "service-secret"},
+		{Organization: "org", ClientSecret: "", GrantTypes: service.GrantTypes},
+	} {
+		invalid.Owner, invalid.Name, invalid.ClientId = service.Owner, service.Name, service.ClientId
+		rejected, denial, err := GetTokenExchangeToken(&invalid, invalid.ClientSecret, raw, "urn:ietf:params:oauth:token-type:access_token", "service", "system.login", "login.test")
+		require.NoError(t, err)
+		require.NotNil(t, denial)
+		assert.Nil(t, rejected)
+	}
 	for _, tc := range []struct{ name, secret, tokenType, audience, scope string }{
-		{"wrong secret", "bad", "urn:ietf:params:oauth:token-type:access_token", "service", "mcp:invoke"},
-		{"wrong audience", "service-secret", "urn:ietf:params:oauth:token-type:access_token", "other", "mcp:invoke"},
+		{"wrong secret", "bad", "urn:ietf:params:oauth:token-type:access_token", "service", "system.login"},
+		{"wrong audience", "service-secret", "urn:ietf:params:oauth:token-type:access_token", "other", "system.login"},
 		{"scope expansion", "service-secret", "urn:ietf:params:oauth:token-type:access_token", "service", "admin"},
-		{"id token", "service-secret", "urn:ietf:params:oauth:token-type:id_token", "service", "mcp:invoke"},
+		{"id token", "service-secret", "urn:ietf:params:oauth:token-type:id_token", "service", "system.login"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			token, denial, err := GetTokenExchangeToken(service, tc.secret, raw, tc.tokenType, tc.audience, tc.scope, "login.test")
@@ -97,6 +119,20 @@ func TestResourceExchange(t *testing.T) {
 			require.NoError(t, err)
 		}, func() {
 			_, err = db.Where("name = ?", source.Name).Cols("expires_in").Update(&Token{ExpiresIn: 3600})
+			require.NoError(t, err)
+		}},
+		{"source client disabled", func() {
+			_, err = db.Where("name = ?", sourceApp.Name).Cols("disable_signin").Update(&Application{DisableSignin: true})
+			require.NoError(t, err)
+		}, func() {
+			_, err = db.Where("name = ?", sourceApp.Name).Cols("disable_signin").Update(&Application{DisableSignin: false})
+			require.NoError(t, err)
+		}},
+		{"parent token hash mismatch", func() {
+			_, err = db.Where("name = ?", source.Name).Cols("access_token").Update(&Token{AccessToken: another.AccessToken})
+			require.NoError(t, err)
+		}, func() {
+			_, err = db.Where("name = ?", source.Name).Cols("access_token").Update(&Token{AccessToken: raw})
 			require.NoError(t, err)
 		}},
 		{"unredeemed code", func() {
@@ -120,7 +156,6 @@ func TestResourceExchange(t *testing.T) {
 			_, err = db.Where("name = ?", "alice").Cols("is_forbidden").Update(&User{IsForbidden: false})
 			require.NoError(t, err)
 		}},
-		{"resource removed", func() { t.Setenv("oauthTokenExchangeResources", `{"service":["https://knowledge.test/mcp/other/kb"]}`) }, func() { t.Setenv("oauthTokenExchangeResources", `{"service":["https://knowledge.test/mcp/owner/kb"]}`) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.mutate()
@@ -128,14 +163,16 @@ func TestResourceExchange(t *testing.T) {
 			result, handled := IntrospectResourceToken(service, exchanged.AccessToken, "access_token", "login.test")
 			require.True(t, handled)
 			assert.False(t, result.Active)
-			token, denial, err := GetTokenExchangeToken(service, "service-secret", raw, "urn:ietf:params:oauth:token-type:access_token", "service", "mcp:invoke", "login.test")
+			if tc.name == "parent token hash mismatch" {
+				return
+			}
+			token, denial, err := GetTokenExchangeToken(service, "service-secret", raw, "urn:ietf:params:oauth:token-type:access_token", "service", "system.login", "login.test")
 			require.NoError(t, err)
 			require.NotNil(t, denial)
 			assert.Nil(t, token)
 		})
 	}
 
-	// Signed but unauthorized claims must fail even when a matching row exists.
 	cert, err := getCertByApplication(sourceApp)
 	require.NoError(t, err)
 	key, err := jwt.ParseRSAPrivateKeyFromPEM([]byte(cert.PrivateKey))
@@ -155,7 +192,7 @@ func TestResourceExchange(t *testing.T) {
 		{"multiple audiences", func(c *resourceExchangeClaims) { c.Audience = append(c.Audience, "service") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, c, err := validateResourceAccessToken(raw, "https://login.test")
+			_, _, c, err := validateResourceAccessToken(raw, "https://login.test", nil, nil)
 			require.NoError(t, err)
 			tc.mutate(c)
 			signed, err := jwt.NewWithClaims(jwt.SigningMethodRS256, c).SignedString(key)
@@ -166,14 +203,12 @@ func TestResourceExchange(t *testing.T) {
 			row.AccessTokenHash = ""
 			_, err = AddToken(&row)
 			require.NoError(t, err)
-			token, denial, err := GetTokenExchangeToken(service, "service-secret", signed, "urn:ietf:params:oauth:token-type:access_token", "service", "mcp:invoke", "login.test")
+			token, denial, err := GetTokenExchangeToken(service, "service-secret", signed, "urn:ietf:params:oauth:token-type:access_token", "service", "system.login", "login.test")
 			require.NoError(t, err)
 			require.NotNil(t, denial)
 			assert.Nil(t, token)
 			info, handled := IntrospectResourceToken(service, signed, "access_token", "login.test")
 			if tc.name == "wrong authorized party" {
-				// Legacy introspection selects the requester's certificate and
-				// rejects this signature; the opt-in hook does not intercept it.
 				assert.False(t, handled)
 				_, err := ParseJwtTokenByApplication(signed, service)
 				require.Error(t, err)
@@ -183,11 +218,10 @@ func TestResourceExchange(t *testing.T) {
 			assert.False(t, info.Active)
 		})
 	}
-	// Standard JWT sources use the same verified subject and persisted user.
 	sourceApp.TokenFormat = "JWT-Standard"
 	_, err = db.Where("name = ?", sourceApp.Name).Cols("token_format").Update(sourceApp)
 	require.NoError(t, err)
-	standard, _, standardName, err := generateJwtToken(sourceApp, user, "", "", "", "mcp:invoke", source.Resource, "login.test")
+	standard, _, standardName, err := generateJwtToken(sourceApp, user, "", "", "", "system.login", source.Resource, "login.test")
 	require.NoError(t, err)
 	standardRow := *source
 	standardRow.Name = standardName
@@ -195,50 +229,188 @@ func TestResourceExchange(t *testing.T) {
 	standardRow.AccessTokenHash = ""
 	_, err = AddToken(&standardRow)
 	require.NoError(t, err)
-	_, _, _, err = validateResourceAccessToken(standard, "https://login.test")
+	_, _, _, err = validateResourceAccessToken(standard, "https://login.test", nil, nil)
 	require.NoError(t, err)
-	standardResult, denial, err := GetTokenExchangeToken(service, "service-secret", standard, "urn:ietf:params:oauth:token-type:access_token", "service", "mcp:invoke", "login.test")
+	standardResult, denial, err := GetTokenExchangeToken(service, "service-secret", standard, "urn:ietf:params:oauth:token-type:access_token", "service", "system.login", "login.test")
 	require.NoError(t, err)
 	require.Nil(t, denial)
 	require.NotNil(t, standardResult)
 	sourceApp.TokenFormat = "JWT"
 	_, err = db.Where("name = ?", sourceApp.Name).Cols("token_format").Update(sourceApp)
 	require.NoError(t, err)
-	t.Setenv("oauthTokenExchangeResources", "")
-	result, handled = IntrospectResourceToken(service, exchanged.AccessToken, "access_token", "login.test")
-	require.True(t, handled)
-	assert.False(t, result.Active)
-	_, _, _, policyDenial, err := parseAndValidateSubjectToken(standard, "service")
+	_, _, _, legacyDenial, err := parseAndValidateSubjectToken(standard, "service")
 	require.NoError(t, err)
-	require.NotNil(t, policyDenial)
-	_, denial, err = GetTokenExchangeToken(service, "service-secret", exchanged.AccessToken, "urn:ietf:params:oauth:token-type:access_token", "service", "mcp:invoke", "login.test")
+	require.NotNil(t, legacyDenial)
+	_, denial, err = GetTokenExchangeToken(service, "service-secret", exchanged.AccessToken, "urn:ietf:params:oauth:token-type:access_token", "service", "system.login", "login.test")
 	require.NoError(t, err)
 	require.NotNil(t, denial)
-	_, handled = IntrospectResourceToken(service, raw, "access_token", "login.test")
-	assert.False(t, handled)
+	result, handled = IntrospectResourceToken(service, raw, "access_token", "login.test")
+	require.True(t, handled)
+	assert.True(t, result.Active)
 
 	for _, format := range []string{"JWT"} {
 		t.Run("legacy "+format, func(t *testing.T) {
 			sourceApp.TokenFormat = format
 			_, err := db.Where("name = ?", sourceApp.Name).Cols("token_format").Update(sourceApp)
 			require.NoError(t, err)
-			legacy, _, _, err := generateJwtToken(sourceApp, user, "", "", "", "mcp:invoke", "", "login.test")
+			legacy, _, _, err := generateJwtToken(sourceApp, user, "", "", "", "system.login", "", "login.test")
 			require.NoError(t, err)
 			owner, name, scope, denial, err := parseAndValidateSubjectToken(legacy, "dynamic")
 			require.NoError(t, err)
 			require.Nil(t, denial)
 			assert.Equal(t, "org", owner)
 			assert.Equal(t, "alice", name)
-			assert.Equal(t, "mcp:invoke", scope)
+			assert.Equal(t, "system.login", scope)
 		})
 	}
-	// Enabling S does not replace its ordinary introspection path.
-	t.Setenv("oauthTokenExchangeResources", `{"service":["https://knowledge.test/mcp/owner/kb"]}`)
 	legacyService := *service
 	legacyService.ExpireInHours = 1
-	legacy, _, _, err := generateJwtToken(&legacyService, user, "", "", "", "mcp:invoke", "", "login.test")
+	legacy, _, _, err := generateJwtToken(&legacyService, user, "", "", "", "system.login", "", "login.test")
 	require.NoError(t, err)
 	_, handled = IntrospectResourceToken(service, legacy, "access_token", "login.test")
 	assert.False(t, handled)
+	legacyExchanged, legacyDenial, err := GetTokenExchangeToken(service, "service-secret", legacy, "urn:ietf:params:oauth:token-type:access_token", "service", "system.login", "login.test")
+	require.NoError(t, err)
+	require.Nil(t, legacyDenial)
+	require.NotNil(t, legacyExchanged)
 	assert.LessOrEqual(t, claims.ExpiresAt.Unix(), time.Now().Unix()+300)
+	legacyService.IsShared = true
+	shared, _, _, err := generateJwtToken(&legacyService, user, "", "", "", "system.login", "", "login.test")
+	require.NoError(t, err)
+	sharedExchange, denial, err := GetTokenExchangeToken(service, service.ClientSecret, shared, "urn:ietf:params:oauth:token-type:access_token", service.ClientId, "system.login", "login.test")
+	require.NoError(t, err)
+	require.Nil(t, denial)
+	require.NotNil(t, sharedExchange)
+
+	ordinary := *sourceApp
+	ordinary.Name, ordinary.ClientId, ordinary.RegistrationAccessToken = "ordinary", "ordinary", ""
+	ordinary.GrantTypes = []string{"authorization_code", "refresh_token", "token"}
+	_, err = db.Insert(&ordinary)
+	require.NoError(t, err)
+	ordinaryToken, err := GetTokenByUser(&ordinary, user, "profile", "", "ordinary-session", "login.test")
+	require.NoError(t, err)
+	require.NotNil(t, ordinaryToken)
+	ordinaryResult, err := RefreshToken(&ordinary, "refresh_token", ordinaryToken.RefreshToken, "", ordinary.ClientId, ordinary.ClientSecret, "", "login.test", "")
+	require.NoError(t, err)
+	ordinaryRefreshed, ok := ordinaryResult.(*TokenWrapper)
+	require.True(t, ok, "ordinary application refresh returned %T", ordinaryResult)
+	assert.Equal(t, "profile", ordinaryRefreshed.Scope)
+
+	t.Run("confidential authorization without PKCE", func(t *testing.T) {
+		code, err := GetOAuthCode("org/alice", sourceApp.ClientId, "", "password", "code", sourceApp.RedirectUris[0], "system.login", "state", "nonce", "", source.Resource, "login-session", "login.test", "en")
+		require.NoError(t, err)
+		require.Empty(t, code.Message)
+		_, denial, err := GetAuthorizationCodeToken(sourceApp, "", code.Code, "", source.Resource)
+		require.NoError(t, err)
+		require.NotNil(t, denial)
+		assert.Equal(t, InvalidClient, denial.Error)
+		result, err := GetOAuthToken("authorization_code", sourceApp.ClientId, sourceApp.ClientSecret, code.Code, "", "", "", "", "", "login.test", "", "", "", "en", "", "", "", "", "", "", source.Resource, "")
+		require.NoError(t, err)
+		tokens, ok := result.(*TokenWrapper)
+		require.True(t, ok, "confidential authorization returned %T", result)
+		exchanged, denial, err := GetTokenExchangeToken(service, service.ClientSecret, tokens.AccessToken, "urn:ietf:params:oauth:token-type:access_token", service.ClientId, "system.login", "login.test")
+		require.NoError(t, err)
+		require.Nil(t, denial)
+		require.NotNil(t, exchanged)
+	})
+	t.Run("dynamic service exchanges static resource token", func(t *testing.T) {
+		service.RegistrationAccessToken = "service-registration"
+		service.GrantTypes = append(service.GrantTypes, "client_credentials")
+		_, err := db.Where("name = ?", service.Name).Cols("registration_access_token", "grant_types").Update(service)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			service.RegistrationAccessToken = ""
+			service.GrantTypes = service.GrantTypes[:1]
+			_, err := db.Where("name = ?", service.Name).Cols("registration_access_token", "grant_types").Update(service)
+			require.NoError(t, err)
+		})
+		raw, _, name, err := generateJwtToken(&ordinary, user, "", "", "", "system.login", source.Resource, "login.test")
+		require.NoError(t, err)
+		_, err = AddToken(&Token{Owner: ordinary.Owner, Name: name, Application: ordinary.Name, Organization: ordinary.Organization, User: user.Name, AccessToken: raw, ExpiresIn: 3600, Scope: "system.login", TokenType: "Bearer", CodeIsUsed: true, Resource: source.Resource})
+		require.NoError(t, err)
+		result, err := GetOAuthToken("urn:ietf:params:oauth:grant-type:token-exchange", service.ClientId, service.ClientSecret, "", "", "system.login", "", "", "", "login.test", "", "", "", "en", raw, "urn:ietf:params:oauth:token-type:access_token", "", "", "", service.ClientId, "", "")
+		require.NoError(t, err)
+		tokens, ok := result.(*TokenWrapper)
+		require.True(t, ok, "dynamic service exchange returned %T", result)
+		assert.Equal(t, "urn:ietf:params:oauth:token-type:access_token", tokens.IssuedTokenType)
+		info, handled := IntrospectResourceToken(service, tokens.AccessToken, "access_token", "login.test")
+		require.True(t, handled)
+		require.True(t, info.Active)
+		assert.Equal(t, "user-id", info.Sub)
+		assert.Equal(t, []string{service.ClientId}, info.Aud)
+		result, err = GetOAuthToken("client_credentials", service.ClientId, service.ClientSecret, "", "", "system.login", "", "", "", "login.test", "", "", "", "en", "", "", "", "", "", "", "", "")
+		require.NoError(t, err)
+		_, ok = result.(*TokenWrapper)
+		require.True(t, ok, "dynamic client_credentials returned %T", result)
+		result, err = GetOAuthToken("password", service.ClientId, service.ClientSecret, "", "", "system.login", "", "", "", "login.test", "", "", "", "en", "", "", "", "", "", "", "", "")
+		require.NoError(t, err)
+		denial, ok := result.(*TokenError)
+		require.True(t, ok)
+		assert.Equal(t, UnsupportedGrantType, denial.Error)
+
+	})
+
+	for _, format := range []string{"JWT", "JWT-Standard"} {
+		t.Run("refresh "+format, func(t *testing.T) {
+			sourceApp.TokenFormat = format
+			_, err := db.Where("name = ?", sourceApp.Name).Cols("token_format").Update(sourceApp)
+			require.NoError(t, err)
+			verifier := "a-test-pkce-verifier-with-at-least-forty-three-characters"
+			code, err := GetOAuthCode("org/alice", "dynamic", "", "password", "code", sourceApp.RedirectUris[0], "system.login", "state", "nonce", pkceChallenge(verifier), source.Resource, "login-session", "login.test", "en")
+			require.NoError(t, err)
+			require.Empty(t, code.Message)
+			require.NotEmpty(t, code.Code)
+			_, denial, err := GetAuthorizationCodeToken(sourceApp, "", code.Code, "wrong-verifier", source.Resource)
+			require.NoError(t, err)
+			require.NotNil(t, denial)
+			assert.Equal(t, InvalidGrant, denial.Error)
+			result, err := GetOAuthToken("authorization_code", "dynamic", "", code.Code, verifier, "", "", "", "", "login.test", "", "", "", "en", "", "", "", "", "", "", source.Resource, "")
+			require.NoError(t, err)
+			tokens, ok := result.(*TokenWrapper)
+			require.True(t, ok, "authorization-code exchange returned %T", result)
+			_, err = db.Where("refresh_token_hash = ?", getTokenHash(tokens.RefreshToken)).Cols("code_challenge", "code_is_used", "code_expire_in").Update(&Token{CodeChallenge: "", CodeIsUsed: false, CodeExpireIn: 0})
+			require.NoError(t, err)
+			legacyRefresh, err := RefreshToken(sourceApp, "refresh_token", tokens.RefreshToken, "", "dynamic", "", "", "login.test", "")
+			require.NoError(t, err)
+			tokens, ok = legacyRefresh.(*TokenWrapper)
+			require.True(t, ok, "existing refresh tokens must remain usable, got %T", legacyRefresh)
+			for _, tc := range []struct{ name, scope, resource string }{
+				{"scope expansion", "system.login admin", source.Resource},
+				{"resource substitution", "", "https://knowledge.test/mcp/other/kb"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					result, err := RefreshToken(sourceApp, "refresh_token", tokens.RefreshToken, tc.scope, "dynamic", "", tc.resource, "login.test", "")
+					require.NoError(t, err)
+					_, denied := result.(*TokenError)
+					assert.True(t, denied, "refresh must reject an expanded grant")
+				})
+			}
+			for range 2 {
+				previousRefresh := tokens.RefreshToken
+				result, err := RefreshToken(sourceApp, "refresh_token", previousRefresh, "", "dynamic", "", "", "login.test", "")
+				require.NoError(t, err)
+				tokens, ok = result.(*TokenWrapper)
+				require.True(t, ok, "refresh returned %T", result)
+				info, handled := IntrospectResourceToken(service, tokens.AccessToken, "access_token", "login.test")
+				require.True(t, handled)
+				assert.True(t, info.Active)
+				assert.Equal(t, []string{source.Resource}, info.Aud)
+				assert.Equal(t, "system.login", info.Scope)
+				delegated, denial, err := GetTokenExchangeToken(service, "service-secret", tokens.AccessToken, "urn:ietf:params:oauth:token-type:access_token", "service", "system.login", "login.test")
+				require.NoError(t, err)
+				require.Nil(t, denial)
+				require.NotNil(t, delegated)
+				info, handled = IntrospectResourceToken(service, delegated.AccessToken, "access_token", "login.test")
+				require.True(t, handled)
+				assert.True(t, info.Active)
+				assert.Equal(t, "user-id", info.Sub)
+				assert.Equal(t, "system.login", info.Scope)
+				result, err = RefreshToken(sourceApp, "refresh_token", previousRefresh, "", "dynamic", "", "", "login.test", "")
+				require.NoError(t, err)
+				_, denied := result.(*TokenError)
+				assert.True(t, denied, "rotated refresh tokens must not be replayed")
+			}
+
+		})
+	}
 }

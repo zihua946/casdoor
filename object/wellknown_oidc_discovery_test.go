@@ -36,8 +36,8 @@ func TestDiscoveryRegistrationDefaultsToKnowyet(t *testing.T) {
 	}
 }
 
-func TestDiscoveryRegistrationConfiguredOrganization(t *testing.T) {
+func TestDiscoveryRegistrationCannotOverrideKnowyet(t *testing.T) {
 	t.Setenv("origin", "https://login.test")
 	t.Setenv("oauthRegistrationOrganization", "team space")
-	assert.Equal(t, "https://login.test/api/oauth/register?organization=team+space", GetOidcDiscovery("ignored", "").RegistrationEndpoint)
+	assert.Equal(t, "https://login.test/api/oauth/register?organization=knowyet", GetOidcDiscovery("ignored", "").RegistrationEndpoint)
 }

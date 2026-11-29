@@ -178,11 +178,7 @@ func GetOidcDiscovery(host string, applicationName string) OidcDiscovery {
 		DPoPSigningAlgValuesSupported:          []string{"RS256", "RS512", "ES256", "ES384", "ES512", "PS256", "PS384", "PS512"},
 	}
 
-	organization := conf.GetConfigString("oauthRegistrationOrganization")
-	if organization == "" {
-		organization = "knowyet"
-	}
-	oidcDiscovery.RegistrationEndpoint += "?organization=" + url.QueryEscape(organization)
+	oidcDiscovery.RegistrationEndpoint += "?organization=" + url.QueryEscape(DefaultDynamicClientOrganization)
 	return oidcDiscovery
 }
 

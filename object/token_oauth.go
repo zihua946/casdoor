@@ -72,7 +72,7 @@ func GetOAuthToken(grantType string, clientId string, clientSecret string, code 
 	}
 
 	// Check if grantType is allowed in the current application
-	if !IsGrantTypeValid(grantType, application.GrantTypes) {
+	if !application.IsGrantTypeAllowed(grantType) {
 		return &TokenError{
 			Error:            UnsupportedGrantType,
 			ErrorDescription: fmt.Sprintf("grant_type: %s is not supported in this application", grantType),
@@ -204,6 +204,10 @@ func GetAuthorizationCodeToken(application *Application, clientSecret string, co
 			Error:            InvalidGrant,
 			ErrorDescription: fmt.Sprintf("authorization code has been used for token: [%s]", token.GetId()),
 		}, nil
+	}
+
+	if token.Resource != "" && token.ExpiresIn <= 0 {
+		return nil, &TokenError{Error: InvalidGrant, ErrorDescription: "authorization is revoked"}, nil
 	}
 
 	if token.CodeChallenge != "" {
@@ -620,15 +624,15 @@ func GetTokenExchangeToken(application *Application, clientSecret string, subjec
 		}, nil
 	}
 
-	resources, enabled, policyErr := resourceExchangePolicy(application.ClientId)
-	if policyErr != nil {
-		return nil, nil, policyErr
+	source, sourceApp, resourceToken, routingErr := getResourceExchangeSource(subjectToken)
+	if routingErr != nil {
+		return nil, nil, routingErr
 	}
-	if enabled {
+	if resourceToken {
 		if clientSecret == "" {
 			return nil, &TokenError{Error: InvalidClient, ErrorDescription: "client authentication is required"}, nil
 		}
-		return getResourceExchangeToken(application, subjectToken, subjectTokenType, audience, scope, host, resources)
+		return getResourceExchangeToken(application, subjectToken, subjectTokenType, audience, scope, host, source, sourceApp)
 	}
 
 	if subjectToken == "" {

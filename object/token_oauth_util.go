@@ -93,7 +93,7 @@ type IntrospectionResponse struct {
 	Aud                []string          `json:"aud,omitempty"`
 	Iss                string            `json:"iss,omitempty"`
 	Jti                string            `json:"jti,omitempty"`
-	Cnf                *DPoPConfirmation `json:"cnf,omitempty"` // RFC 9449 DPoP key binding
+	Cnf                *DPoPConfirmation `json:"cnf,omitempty"`
 }
 
 type DeviceAuthCache struct {
@@ -167,6 +167,9 @@ func pkceChallenge(verifier string) string {
 // IsGrantTypeValid checks if grantType is allowed in the current application.
 // authorization_code is allowed by default.
 func IsGrantTypeValid(method string, grantTypes []string) bool {
+	if (method == "token" || method == "id_token") && slices.Contains(grantTypes, "implicit") {
+		return true
+	}
 	if method == "authorization_code" {
 		return true
 	}
@@ -334,6 +337,10 @@ func GetOAuthCode(userId string, clientId string, provider string, signinMethod 
 		}, nil
 	}
 
+	if !application.IsGrantTypeAllowed("authorization_code") {
+		return &Code{Message: "authorization_code is not enabled for this client"}, nil
+	}
+
 	// Expand regex/wildcard scopes to concrete scope names.
 	expandedScope, ok := IsScopeValidAndExpand(scope, application)
 	if !ok {
@@ -395,7 +402,7 @@ func GetOAuthCode(userId string, clientId string, provider string, signinMethod 
 	}, nil
 }
 
-func RefreshToken(application *Application, grantType string, refreshToken string, scope string, clientId string, clientSecret string, resource string, host string, dpopProof string) (interface{}, error) {
+func RefreshToken(application *Application, grantType string, refreshToken string, scope string, clientId string, clientSecret string, resource string, host string, dpopProof string) (any, error) {
 	if grantType != "refresh_token" {
 		return &TokenError{
 			Error:            UnsupportedGrantType,
@@ -440,6 +447,10 @@ func RefreshToken(application *Application, grantType string, refreshToken strin
 			Error:            InvalidGrant,
 			ErrorDescription: "refresh token is expired",
 		}, nil
+	}
+
+	if token.Resource != "" && token.CodeExpireIn > 0 && !token.CodeIsUsed {
+		return &TokenError{Error: InvalidGrant, ErrorDescription: "authorization code has not been redeemed"}, nil
 	}
 
 	// The refresh token must belong to the authenticated client, exactly as the
@@ -497,6 +508,16 @@ func RefreshToken(application *Application, grantType string, refreshToken strin
 
 	if scope == "" {
 		scope = oldTokenScope
+	} else if token.Resource != "" {
+		grantedScopes := strings.Fields(oldTokenScope)
+		for requested := range strings.FieldsSeq(scope) {
+			if !slices.Contains(grantedScopes, requested) {
+				return &TokenError{
+					Error:            InvalidScope,
+					ErrorDescription: "requested scope exceeds the original grant",
+				}, nil
+			}
+		}
 	}
 
 	// generate a new token
@@ -680,8 +701,6 @@ func mintImplicitToken(application *Application, username string, scope string, 
 // It uses the ISSUING application's certificate (not the requesting client's) and
 // enforces audience binding to prevent cross-client token reuse.
 func parseAndValidateSubjectToken(subjectToken string, requestingClientId string) (owner, name, scope string, tokenErr *TokenError, err error) {
-	// A new delegated token must never enter the legacy exchange path (which
-	// would drop its parent revocation binding). Unverified data can only deny.
 	candidate := &resourceExchangeClaims{}
 	if _, _, parseErr := jwt.NewParser().ParseUnverified(subjectToken, candidate); parseErr == nil && candidate.ParentHash != "" {
 		return "", "", "", &TokenError{Error: InvalidGrant, ErrorDescription: "resource exchange tokens cannot be exchanged again"}, nil
@@ -705,10 +724,10 @@ func parseAndValidateSubjectToken(subjectToken string, requestingClientId string
 		return "", "", "", &TokenError{Error: InvalidGrant, ErrorDescription: fmt.Sprintf("subject_token issuing application not found: %s", unverifiedClaims.Azp)}, nil
 	}
 
-	// Resource-bound dynamic grants require the operator's explicit delegation
-	// policy, regardless of JWT format. Do not change ordinary legacy exchanges.
-	if issuingApp.IsDynamicMCPClient() && (len(unverifiedClaims.Audience) != 1 || unverifiedClaims.Audience[0] != issuingApp.ClientId) {
-		return "", "", "", &TokenError{Error: InvalidGrant, ErrorDescription: "dynamic resource tokens require an explicit exchange policy"}, nil
+	for _, audience := range unverifiedClaims.Audience {
+		if audience != "" && audience != issuingApp.ClientId && validateResourceURI(audience) == nil {
+			return "", "", "", &TokenError{Error: InvalidGrant, ErrorDescription: "resource tokens must use resource token exchange"}, nil
+		}
 	}
 
 	cert, err := getCertByApplication(issuingApp)
