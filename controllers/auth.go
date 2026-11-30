@@ -207,7 +207,7 @@ func (c *ApiController) HandleLoggedIn(application *object.Application, user *ob
 			resp = codeToResponse(code)
 		}
 	} else if form.Type == ResponseTypeToken || form.Type == ResponseTypeIdToken { // implicit flow
-		if !object.IsGrantTypeValid(form.Type, application.GrantTypes) {
+		if !application.IsGrantTypeAllowed(form.Type) {
 			resp = &Response{Status: "error", Msg: fmt.Sprintf("error: grant_type: %s is not supported in this application", form.Type), Data: ""}
 		} else {
 			scope := c.Ctx.Input.Query("scope")
