@@ -26,6 +26,7 @@ import (
 
 	"github.com/casdoor/casdoor/i18n"
 	"github.com/casdoor/casdoor/util"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/xorm-io/core"
 )
 
@@ -58,12 +59,13 @@ type Code struct {
 }
 
 type TokenWrapper struct {
-	AccessToken  string `json:"access_token"`
-	IdToken      string `json:"id_token"`
-	RefreshToken string `json:"refresh_token"`
-	TokenType    string `json:"token_type"`
-	ExpiresIn    int    `json:"expires_in"`
-	Scope        string `json:"scope"`
+	IssuedTokenType string `json:"issued_token_type,omitempty"`
+	AccessToken     string `json:"access_token"`
+	IdToken         string `json:"id_token"`
+	RefreshToken    string `json:"refresh_token"`
+	TokenType       string `json:"token_type"`
+	ExpiresIn       int    `json:"expires_in"`
+	Scope           string `json:"scope"`
 }
 
 type TokenError struct {
@@ -77,19 +79,21 @@ type DPoPConfirmation struct {
 }
 
 type IntrospectionResponse struct {
-	Active    bool              `json:"active"`
-	Scope     string            `json:"scope,omitempty"`
-	ClientId  string            `json:"client_id,omitempty"`
-	Username  string            `json:"username,omitempty"`
-	TokenType string            `json:"token_type,omitempty"`
-	Exp       int64             `json:"exp,omitempty"`
-	Iat       int64             `json:"iat,omitempty"`
-	Nbf       int64             `json:"nbf,omitempty"`
-	Sub       string            `json:"sub,omitempty"`
-	Aud       []string          `json:"aud,omitempty"`
-	Iss       string            `json:"iss,omitempty"`
-	Jti       string            `json:"jti,omitempty"`
-	Cnf       *DPoPConfirmation `json:"cnf,omitempty"` // RFC 9449 DPoP key binding
+	ClientOrganization string            `json:"client_organization,omitempty"`
+	ClientDynamicMCP   bool              `json:"client_dynamic_mcp,omitempty"`
+	Active             bool              `json:"active"`
+	Scope              string            `json:"scope,omitempty"`
+	ClientId           string            `json:"client_id,omitempty"`
+	Username           string            `json:"username,omitempty"`
+	TokenType          string            `json:"token_type,omitempty"`
+	Exp                int64             `json:"exp,omitempty"`
+	Iat                int64             `json:"iat,omitempty"`
+	Nbf                int64             `json:"nbf,omitempty"`
+	Sub                string            `json:"sub,omitempty"`
+	Aud                []string          `json:"aud,omitempty"`
+	Iss                string            `json:"iss,omitempty"`
+	Jti                string            `json:"jti,omitempty"`
+	Cnf                *DPoPConfirmation `json:"cnf,omitempty"`
 }
 
 type DeviceAuthCache struct {
@@ -163,6 +167,9 @@ func pkceChallenge(verifier string) string {
 // IsGrantTypeValid checks if grantType is allowed in the current application.
 // authorization_code is allowed by default.
 func IsGrantTypeValid(method string, grantTypes []string) bool {
+	if (method == "token" || method == "id_token") && slices.Contains(grantTypes, "implicit") {
+		return true
+	}
 	if method == "authorization_code" {
 		return true
 	}
@@ -330,6 +337,10 @@ func GetOAuthCode(userId string, clientId string, provider string, signinMethod 
 		}, nil
 	}
 
+	if !application.IsGrantTypeAllowed("authorization_code") {
+		return &Code{Message: "authorization_code is not enabled for this client"}, nil
+	}
+
 	// Expand regex/wildcard scopes to concrete scope names.
 	expandedScope, ok := IsScopeValidAndExpand(scope, application)
 	if !ok {
@@ -391,7 +402,7 @@ func GetOAuthCode(userId string, clientId string, provider string, signinMethod 
 	}, nil
 }
 
-func RefreshToken(application *Application, grantType string, refreshToken string, scope string, clientId string, clientSecret string, resource string, host string, dpopProof string) (interface{}, error) {
+func RefreshToken(application *Application, grantType string, refreshToken string, scope string, clientId string, clientSecret string, resource string, host string, dpopProof string) (any, error) {
 	if grantType != "refresh_token" {
 		return &TokenError{
 			Error:            UnsupportedGrantType,
@@ -436,6 +447,10 @@ func RefreshToken(application *Application, grantType string, refreshToken strin
 			Error:            InvalidGrant,
 			ErrorDescription: "refresh token is expired",
 		}, nil
+	}
+
+	if token.Resource != "" && token.CodeExpireIn > 0 && !token.CodeIsUsed {
+		return &TokenError{Error: InvalidGrant, ErrorDescription: "authorization code has not been redeemed"}, nil
 	}
 
 	// The refresh token must belong to the authenticated client, exactly as the
@@ -493,6 +508,16 @@ func RefreshToken(application *Application, grantType string, refreshToken strin
 
 	if scope == "" {
 		scope = oldTokenScope
+	} else if token.Resource != "" {
+		grantedScopes := strings.Fields(oldTokenScope)
+		for requested := range strings.FieldsSeq(scope) {
+			if !slices.Contains(grantedScopes, requested) {
+				return &TokenError{
+					Error:            InvalidScope,
+					ErrorDescription: "requested scope exceeds the original grant",
+				}, nil
+			}
+		}
 	}
 
 	// generate a new token
@@ -676,6 +701,11 @@ func mintImplicitToken(application *Application, username string, scope string, 
 // It uses the ISSUING application's certificate (not the requesting client's) and
 // enforces audience binding to prevent cross-client token reuse.
 func parseAndValidateSubjectToken(subjectToken string, requestingClientId string) (owner, name, scope string, tokenErr *TokenError, err error) {
+	candidate := &resourceExchangeClaims{}
+	if _, _, parseErr := jwt.NewParser().ParseUnverified(subjectToken, candidate); parseErr == nil && candidate.ParentHash != "" {
+		return "", "", "", &TokenError{Error: InvalidGrant, ErrorDescription: "resource exchange tokens cannot be exchanged again"}, nil
+	}
+
 	unverifiedToken, err := ParseJwtTokenWithoutValidation(subjectToken)
 	if err != nil {
 		return "", "", "", &TokenError{Error: InvalidGrant, ErrorDescription: fmt.Sprintf("invalid subject_token: %s", err.Error())}, nil
@@ -692,6 +722,12 @@ func parseAndValidateSubjectToken(subjectToken string, requestingClientId string
 	}
 	if issuingApp == nil {
 		return "", "", "", &TokenError{Error: InvalidGrant, ErrorDescription: fmt.Sprintf("subject_token issuing application not found: %s", unverifiedClaims.Azp)}, nil
+	}
+
+	for _, audience := range unverifiedClaims.Audience {
+		if audience != "" && audience != issuingApp.ClientId && validateResourceURI(audience) == nil {
+			return "", "", "", &TokenError{Error: InvalidGrant, ErrorDescription: "resource tokens must use resource token exchange"}, nil
+		}
 	}
 
 	cert, err := getCertByApplication(issuingApp)

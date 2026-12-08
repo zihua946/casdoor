@@ -412,6 +412,19 @@ func (c *ApiController) Logout() {
 		// "client_id"), see: https://github.com/casdoor/casdoor/issues/5607
 		// TODO https://github.com/casdoor/casdoor/pull/1494#discussion_r1095675265
 		if user == "" {
+			if redirectUri != "" {
+				var application *object.Application
+				if clientId != "" {
+					app, err := object.GetApplicationByClientId(clientId)
+					if err != nil {
+						c.ResponseError(err.Error())
+						return
+					}
+					application = app
+				}
+				c.redirectToPostLogout(application, redirectUri, state)
+				return
+			}
 			c.ResponseOk()
 			return
 		}
