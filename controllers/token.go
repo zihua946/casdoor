@@ -17,6 +17,7 @@ package controllers
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/beego/beego/v2/core/utils/pagination"
@@ -349,6 +350,10 @@ func (c *ApiController) GetOAuthToken() {
 
 	token, err := object.GetOAuthToken(grantType, clientId, clientSecret, code, verifier, scope, nonce, username, password, host, refreshToken, tag, avatar, c.GetAcceptLanguage(), subjectToken, subjectTokenType, assertion, clientAssertion, clientAssertionType, audience, resource, dpopProof)
 	if err != nil {
+		if grantType == "refresh_token" {
+			c.tokenServiceUnavailable()
+			return
+		}
 		c.ResponseError(err.Error())
 		return
 	}
@@ -410,12 +415,19 @@ func (c *ApiController) RefreshToken() {
 	dpopProof := c.Ctx.Request.Header.Get("DPoP")
 	refreshToken2, err := object.RefreshToken(application, grantType, refreshToken, scope, clientId, clientSecret, resource, host, dpopProof)
 	if err != nil {
-		c.ResponseError(err.Error())
+		c.tokenServiceUnavailable()
 		return
 	}
 
 	c.Data["json"] = refreshToken2
 	c.SetTokenErrorHttpStatus()
+	c.ServeJSON()
+}
+
+func (c *ApiController) tokenServiceUnavailable() {
+	c.Ctx.Output.SetStatus(http.StatusServiceUnavailable)
+	c.Ctx.Output.Header("Cache-Control", "no-store")
+	c.Data["json"] = &object.TokenError{Error: "temporarily_unavailable"}
 	c.ServeJSON()
 }
 
@@ -479,7 +491,7 @@ func (c *ApiController) ValidateOAuth(ignoreValidSecret bool) (ok bool, applicat
 
 	application, err = object.GetApplicationByClientId(clientId)
 	if err != nil {
-		c.ResponseTokenError(object.InvalidClient, err.Error())
+		c.tokenServiceUnavailable()
 		return
 	}
 
@@ -515,7 +527,10 @@ func (c *ApiController) IntrospectToken() {
 		return
 	}
 
-	if response, handled := object.IntrospectResourceToken(application, tokenValue, c.Ctx.Input.Query("token_type_hint"), c.Ctx.Request.Host); handled {
+	if response, handled, err := object.IntrospectResourceToken(application, tokenValue, c.Ctx.Input.Query("token_type_hint"), c.Ctx.Request.Host); err != nil {
+		c.tokenServiceUnavailable()
+		return
+	} else if handled {
 		c.Data["json"] = response
 		c.ServeJSON()
 		return
@@ -531,7 +546,7 @@ func (c *ApiController) IntrospectToken() {
 	if tokenTypeHint != "" {
 		token, err = object.GetTokenByTokenValue(tokenValue, tokenTypeHint)
 		if err != nil {
-			c.ResponseTokenError(object.InvalidRequest, err.Error())
+			c.tokenServiceUnavailable()
 			return
 		}
 		if token == nil || token.ExpiresIn <= 0 {

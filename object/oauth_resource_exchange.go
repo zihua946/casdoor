@@ -4,6 +4,7 @@ package object
 
 import (
 	"crypto/subtle"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -53,12 +54,14 @@ func getResourceExchangeSource(raw string) (*Token, *Application, bool, error) {
 	return row, app, true, nil
 }
 
+var errResourceLookup = errors.New("resource token lookup failed")
+
 func validateResourceAccessToken(raw, issuer string, row *Token, app *Application) (*Token, *Application, *resourceExchangeClaims, error) {
 	var err error
 	if row == nil {
 		row, err = GetTokenByAccessToken(raw)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, errResourceLookup
 		}
 	}
 	if row == nil || row.AccessTokenHash != getTokenHash(raw) || row.ExpiresIn <= 0 || row.TokenType != "Bearer" || row.DPoPJkt != "" || (row.CodeExpireIn > 0 && !row.CodeIsUsed) || row.User == "" {
@@ -67,7 +70,7 @@ func validateResourceAccessToken(raw, issuer string, row *Token, app *Applicatio
 	if app == nil {
 		app, err = GetApplication(util.GetId(row.Owner, row.Application))
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, errResourceLookup
 		}
 	}
 	if app == nil || app.DisableSignin {
@@ -75,7 +78,7 @@ func validateResourceAccessToken(raw, issuer string, row *Token, app *Applicatio
 	}
 	cert, err := getCertByApplication(app)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, errResourceLookup
 	}
 	if cert == nil {
 		return nil, nil, nil, fmt.Errorf("missing signing certificate")
@@ -91,7 +94,7 @@ func validateResourceAccessToken(raw, issuer string, row *Token, app *Applicatio
 	}
 	user, err := getUser(row.Organization, row.User)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, errResourceLookup
 	}
 	if user == nil || user.IsForbidden || user.IsDeleted || user.Id == "" || claims.Subject != user.Id || claims.Owner != user.Owner || app.Organization != user.Owner || claims.Azp != app.ClientId || claims.Scope != row.Scope || claims.TokenType != "access-token" || claims.IssuedAt == nil || claims.ExpiresAt == nil || len(claims.Audience) != 1 {
 		return nil, nil, nil, fmt.Errorf("invalid access identity")
@@ -169,48 +172,57 @@ func getResourceExchangeToken(app *Application, raw, tokenType, audience, scope,
 	return token, nil, err
 }
 
-func IntrospectResourceToken(app *Application, raw, hint, host string) (*IntrospectionResponse, bool) {
+func IntrospectResourceToken(app *Application, raw, hint, host string) (*IntrospectionResponse, bool, error) {
 	candidate := &resourceExchangeClaims{}
 	_, _, parseErr := jwt.NewParser().ParseUnverified(raw, candidate)
 	controlled := parseErr == nil && candidate.ParentHash != ""
 	if !controlled && candidate.Azp == app.ClientId {
-		return nil, false
+		return nil, false, nil
 	}
 	inactive := &IntrospectionResponse{Active: false}
 	row, sourceApp, resourceToken, err := getResourceExchangeSource(raw)
 	if err != nil {
-		return inactive, true
+		return nil, true, err
 	}
 	if !resourceToken {
-		return nil, false
+		return nil, false, nil
 	}
 	if parseErr != nil || (hint != "" && hint != "access_token") {
-		return inactive, true
+		return inactive, true, nil
 	}
 	_, issuer := getOriginFromHost(host)
 	row, sourceApp, claims, err := validateResourceAccessToken(raw, issuer, row, sourceApp)
+	if errors.Is(err, errResourceLookup) {
+		return nil, true, err
+	}
 	if err != nil {
-		return inactive, true
+		return inactive, true, nil
 	}
 	if controlled {
 		if sourceApp.ClientId != app.ClientId || claims.Audience[0] != app.ClientId || claims.ParentHash == "" {
-			return inactive, true
+			return inactive, true, nil
 		}
 		parent, err := getToken(claims.ParentOwner, claims.ParentName)
-		if err != nil || parent == nil || subtle.ConstantTimeCompare([]byte(parent.AccessTokenHash), []byte(claims.ParentHash)) != 1 {
-			return inactive, true
+		if err != nil {
+			return nil, true, err
+		}
+		if parent == nil || subtle.ConstantTimeCompare([]byte(parent.AccessTokenHash), []byte(claims.ParentHash)) != 1 {
+			return inactive, true, nil
 		}
 		parent, _, parentClaims, err := validateResourceAccessToken(parent.AccessToken, issuer, parent, nil)
+		if errors.Is(err, errResourceLookup) {
+			return nil, true, err
+		}
 		if err != nil || validateResourceDelegation(app, parent, parentClaims) != nil || parentClaims.Subject != claims.Subject || claims.ExpiresAt.After(parentClaims.ExpiresAt.Time) {
-			return inactive, true
+			return inactive, true, nil
 		}
 		for _, scope := range strings.Fields(claims.Scope) {
 			if !slices.Contains(strings.Fields(parentClaims.Scope), scope) {
-				return inactive, true
+				return inactive, true, nil
 			}
 		}
 	} else if validateResourceDelegation(app, row, claims) != nil {
-		return inactive, true
+		return inactive, true, nil
 	}
-	return &IntrospectionResponse{Active: true, Scope: claims.Scope, Username: row.User, TokenType: row.TokenType, Exp: claims.ExpiresAt.Unix(), Iat: claims.IssuedAt.Unix(), Sub: claims.Subject, Aud: claims.Audience, Iss: claims.Issuer, Jti: claims.ID, ClientId: sourceApp.ClientId, ClientOrganization: sourceApp.Organization, ClientDynamicMCP: sourceApp.IsDynamicMCPClient()}, true
+	return &IntrospectionResponse{Active: true, Scope: claims.Scope, Username: row.User, TokenType: row.TokenType, Exp: claims.ExpiresAt.Unix(), Iat: claims.IssuedAt.Unix(), Sub: claims.Subject, Aud: claims.Audience, Iss: claims.Issuer, Jti: claims.ID, ClientId: sourceApp.ClientId, ClientOrganization: sourceApp.Organization, ClientDynamicMCP: sourceApp.IsDynamicMCPClient()}, true, nil
 }

@@ -16,6 +16,30 @@ import (
 	"github.com/xorm-io/xorm"
 )
 
+func TestResourceTokenStoreUnavailable(t *testing.T) {
+	db, err := xorm.NewEngine("sqlite", ":memory:")
+	require.NoError(t, err)
+	previous := ormer
+	ormer = &Ormer{Engine: db}
+	t.Cleanup(func() { ormer = previous; _ = db.Close() })
+	app := &Application{ClientId: "service"}
+	// No token table. A lookup failure cannot prove revocation.
+	result, err := RefreshToken(app, "refresh_token", "missing", "", app.ClientId, "", "", "login.test", "")
+	require.Error(t, err)
+	assert.Nil(t, result)
+	raw, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"azp": "dynamic"}).SignedString([]byte("fixture"))
+	require.NoError(t, err)
+	info, handled, err := IntrospectResourceToken(app, raw, "access_token", "login.test")
+	require.Error(t, err)
+	assert.True(t, handled)
+	assert.Nil(t, info)
+	require.NoError(t, db.Sync2(new(Token)))
+	result, err = RefreshToken(app, "refresh_token", "missing", "", app.ClientId, "", "", "login.test", "")
+	require.NoError(t, err)
+	require.IsType(t, &TokenError{}, result)
+	assert.Equal(t, InvalidGrant, result.(*TokenError).Error)
+}
+
 func TestResourceExchange(t *testing.T) {
 	db, err := xorm.NewEngine("sqlite", ":memory:")
 	require.NoError(t, err)
@@ -48,7 +72,8 @@ func TestResourceExchange(t *testing.T) {
 	source := &Token{Owner: "admin", Name: name, Application: "dynamic", Organization: "org", User: "alice", AccessToken: raw, ExpiresIn: 3600, Scope: "system.login", TokenType: "Bearer", CodeIsUsed: true, CodeExpireIn: time.Now().Add(5 * time.Minute).Unix(), CodeChallenge: "S256-proof", Resource: "https://knowledge.test/mcp/owner/kb"}
 	_, err = AddToken(source)
 	require.NoError(t, err)
-	result, handled := IntrospectResourceToken(service, raw, "access_token", "login.test")
+	result, handled, err := IntrospectResourceToken(service, raw, "access_token", "login.test")
+	require.NoError(t, err)
 	require.True(t, handled)
 	require.True(t, result.Active)
 	assert.Equal(t, "dynamic", result.ClientId)
@@ -65,7 +90,8 @@ func TestResourceExchange(t *testing.T) {
 	assert.Equal(t, "user-id", claims.Subject)
 	assert.Equal(t, "service", claims.Azp)
 	assert.Equal(t, jwt.ClaimStrings{"service"}, claims.Audience)
-	result, handled = IntrospectResourceToken(service, exchanged.AccessToken, "access_token", "login.test")
+	result, handled, err = IntrospectResourceToken(service, exchanged.AccessToken, "access_token", "login.test")
+	require.NoError(t, err)
 	require.True(t, handled)
 	require.True(t, result.Active)
 	assert.Equal(t, "user-id", result.Sub)
@@ -81,7 +107,8 @@ func TestResourceExchange(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, denial)
 	require.NotNil(t, otherExchange)
-	otherInfo, handled := IntrospectResourceToken(service, otherExchange.AccessToken, "access_token", "login.test")
+	otherInfo, handled, err := IntrospectResourceToken(service, otherExchange.AccessToken, "access_token", "login.test")
+	require.NoError(t, err)
 	require.True(t, handled)
 	assert.True(t, otherInfo.Active)
 	assert.Equal(t, "user-id", otherInfo.Sub)
@@ -160,7 +187,8 @@ func TestResourceExchange(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.mutate()
 			defer tc.restore()
-			result, handled := IntrospectResourceToken(service, exchanged.AccessToken, "access_token", "login.test")
+			result, handled, err := IntrospectResourceToken(service, exchanged.AccessToken, "access_token", "login.test")
+			require.NoError(t, err)
 			require.True(t, handled)
 			assert.False(t, result.Active)
 			if tc.name == "parent token hash mismatch" {
@@ -207,7 +235,8 @@ func TestResourceExchange(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, denial)
 			assert.Nil(t, token)
-			info, handled := IntrospectResourceToken(service, signed, "access_token", "login.test")
+			info, handled, err := IntrospectResourceToken(service, signed, "access_token", "login.test")
+			require.NoError(t, err)
 			if tc.name == "wrong authorized party" {
 				assert.False(t, handled)
 				_, err := ParseJwtTokenByApplication(signed, service)
@@ -244,7 +273,8 @@ func TestResourceExchange(t *testing.T) {
 	_, denial, err = GetTokenExchangeToken(service, "service-secret", exchanged.AccessToken, "urn:ietf:params:oauth:token-type:access_token", "service", "system.login", "login.test")
 	require.NoError(t, err)
 	require.NotNil(t, denial)
-	result, handled = IntrospectResourceToken(service, raw, "access_token", "login.test")
+	result, handled, err = IntrospectResourceToken(service, raw, "access_token", "login.test")
+	require.NoError(t, err)
 	require.True(t, handled)
 	assert.True(t, result.Active)
 
@@ -267,7 +297,8 @@ func TestResourceExchange(t *testing.T) {
 	legacyService.ExpireInHours = 1
 	legacy, _, _, err := generateJwtToken(&legacyService, user, "", "", "", "system.login", "", "login.test")
 	require.NoError(t, err)
-	_, handled = IntrospectResourceToken(service, legacy, "access_token", "login.test")
+	_, handled, err = IntrospectResourceToken(service, legacy, "access_token", "login.test")
+	require.NoError(t, err)
 	assert.False(t, handled)
 	legacyExchanged, legacyDenial, err := GetTokenExchangeToken(service, "service-secret", legacy, "urn:ietf:params:oauth:token-type:access_token", "service", "system.login", "login.test")
 	require.NoError(t, err)
@@ -333,7 +364,8 @@ func TestResourceExchange(t *testing.T) {
 		tokens, ok := result.(*TokenWrapper)
 		require.True(t, ok, "dynamic service exchange returned %T", result)
 		assert.Equal(t, "urn:ietf:params:oauth:token-type:access_token", tokens.IssuedTokenType)
-		info, handled := IntrospectResourceToken(service, tokens.AccessToken, "access_token", "login.test")
+		info, handled, err := IntrospectResourceToken(service, tokens.AccessToken, "access_token", "login.test")
+		require.NoError(t, err)
 		require.True(t, handled)
 		require.True(t, info.Active)
 		assert.Equal(t, "user-id", info.Sub)
@@ -391,7 +423,8 @@ func TestResourceExchange(t *testing.T) {
 				require.NoError(t, err)
 				tokens, ok = result.(*TokenWrapper)
 				require.True(t, ok, "refresh returned %T", result)
-				info, handled := IntrospectResourceToken(service, tokens.AccessToken, "access_token", "login.test")
+				info, handled, err := IntrospectResourceToken(service, tokens.AccessToken, "access_token", "login.test")
+				require.NoError(t, err)
 				require.True(t, handled)
 				assert.True(t, info.Active)
 				assert.Equal(t, []string{source.Resource}, info.Aud)
@@ -400,7 +433,8 @@ func TestResourceExchange(t *testing.T) {
 				require.NoError(t, err)
 				require.Nil(t, denial)
 				require.NotNil(t, delegated)
-				info, handled = IntrospectResourceToken(service, delegated.AccessToken, "access_token", "login.test")
+				info, handled, err = IntrospectResourceToken(service, delegated.AccessToken, "access_token", "login.test")
+				require.NoError(t, err)
 				require.True(t, handled)
 				assert.True(t, info.Active)
 				assert.Equal(t, "user-id", info.Sub)

@@ -434,7 +434,10 @@ func RefreshToken(application *Application, grantType string, refreshToken strin
 
 	// check whether the refresh token is valid, and has not expired.
 	token, err := GetTokenByRefreshToken(refreshToken)
-	if err != nil || token == nil {
+	if err != nil {
+		return nil, err
+	}
+	if token == nil {
 		return &TokenError{
 			Error:            InvalidGrant,
 			ErrorDescription: "refresh token is invalid or revoked",
