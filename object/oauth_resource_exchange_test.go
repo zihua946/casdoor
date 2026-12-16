@@ -38,6 +38,29 @@ func TestResourceTokenStoreUnavailable(t *testing.T) {
 	require.NoError(t, err)
 	require.IsType(t, &TokenError{}, result)
 	assert.Equal(t, InvalidGrant, result.(*TokenError).Error)
+
+	// A known grant cannot be verified when the issuer loses its signing certificate.
+	require.NoError(t, db.Sync2(new(Application)))
+	source := &Application{Owner: "admin", Name: "dynamic", ClientId: "dynamic", Cert: "signing"}
+	_, err = db.Insert(source)
+	require.NoError(t, err)
+	token := &Token{Owner: "admin", Name: "grant", Application: source.Name, User: "alice", AccessToken: raw, RefreshToken: "refresh", TokenType: "Bearer", ExpiresIn: 3600, Resource: "https://mcp.test"}
+	_, err = AddToken(token)
+	require.NoError(t, err)
+	for _, scenario := range []string{"store unavailable", "certificate missing"} {
+		t.Run(scenario, func(t *testing.T) {
+			if scenario == "certificate missing" {
+				require.NoError(t, db.Sync2(new(Cert)))
+			}
+			result, err := RefreshToken(source, "refresh_token", token.RefreshToken, "", source.ClientId, "", token.Resource, "login.test", "")
+			require.Error(t, err)
+			assert.Nil(t, result)
+			info, handled, err := IntrospectResourceToken(app, raw, "access_token", "login.test")
+			require.Error(t, err)
+			assert.True(t, handled)
+			assert.Nil(t, info)
+		})
+	}
 }
 
 func TestResourceExchange(t *testing.T) {

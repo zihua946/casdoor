@@ -77,15 +77,12 @@ func validateResourceAccessToken(raw, issuer string, row *Token, app *Applicatio
 		return nil, nil, nil, fmt.Errorf("inactive application")
 	}
 	cert, err := getCertByApplication(app)
-	if err != nil {
+	if err != nil || cert == nil {
 		return nil, nil, nil, errResourceLookup
-	}
-	if cert == nil {
-		return nil, nil, nil, fmt.Errorf("missing signing certificate")
 	}
 	key, err := jwt.ParseRSAPublicKeyFromPEM([]byte(cert.Certificate))
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("invalid signing certificate")
+		return nil, nil, nil, errResourceLookup
 	}
 	claims := &resourceExchangeClaims{}
 	_, err = jwt.ParseWithClaims(raw, claims, func(*jwt.Token) (any, error) { return key, nil }, jwt.WithValidMethods([]string{"RS256"}), jwt.WithExpirationRequired(), jwt.WithIssuedAt(), jwt.WithIssuer(issuer))

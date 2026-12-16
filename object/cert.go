@@ -154,7 +154,7 @@ func getCertByName(name string) (*Cert, error) {
 	cert := Cert{Name: name}
 	existed, err := ormer.Engine.Get(&cert)
 	if err != nil {
-		return &cert, nil
+		return nil, err
 	}
 
 	if existed {
